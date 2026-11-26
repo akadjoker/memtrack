@@ -130,7 +130,7 @@ Shard g_shards[kShards];
 struct Site
 {
     std::atomic<uint64_t> hash;
-    std::atomic<int64_t> liveB, liveC, totB, totC, peakB;
+    std::atomic<int64_t> peakB; // the counters live in the stripes (CStripe); the peak is the shared lower bound, see notePeak
     uint16_t scope;
     uint8_t depth;
     uintptr_t frames[kMaxDepth];
@@ -139,12 +139,25 @@ Site *g_sites = nullptr;
 std::atomic<uint32_t> g_siteCount{0};
 SpinLock g_siteLock;
 
-struct Counters
+// Per-thread striped counters. A thread updates only its own stripe with plain load + store (no lock prefix, no shared cache line);
+// the last stripe is shared by the threads after the (kCStripes-1)th and uses atomic adds. snap() / liveBytes() sum the stripes,
+// so live and total stay exact (a block freed by another thread subtracts in the freeing thread's stripe; only the sum is meaningful).
+// Layout [stripe][site]: a thread touches its own pages only; untouched pages cost no RSS (MAP_NORESERVE).
+constexpr int kCStripes = 64;
+struct Cnt
 {
-    std::atomic<int64_t> liveB{0}, liveC{0}, totB{0}, totC{0}, peakB{0};
+    std::atomic<int64_t> liveB, liveC, totB, totC;
+    std::atomic<int64_t> checked; // live bytes of this stripe when it last looked at the sum (peak bookkeeping)
 };
-Counters g_scopes[kMaxScopes];
-Counters g_total;
+struct CStripe
+{
+    Cnt sites[kSiteCap];
+    Cnt scopes[kMaxScopes];
+    Cnt total;
+};
+CStripe *g_cs = nullptr;
+std::atomic<int64_t> g_scopePeak[kMaxScopes];
+std::atomic<int64_t> g_totalPeak;
 char g_scopeNames[kMaxScopes][40] = {"(none)"};
 std::atomic<uint32_t> g_scopeCount{1};
 SpinLock g_scopeLock;
@@ -226,7 +239,10 @@ MT_NOINLINE void initThread(Tls &t)
 // ---------------------------------------------------------------- the pointer table (sharded, open addressing, backward-shift delete)
 
 inline uint64_t mix(uintptr_t p) { return (static_cast<uint64_t>(p) >> 4) * 0x9E3779B97F4A7C15ull; }
-inline size_t shardOf(uint64_t h) { return static_cast<size_t>(h >> 58); }
+// The shard comes from the 256 KiB region of the address, not from the whole pointer: a thread allocates from its own arena, so it keeps
+// meeting the same few shards (their lock lines stay in its cache) and other threads meet others; hashing the whole pointer sent every
+// thread to every shard and bounced all 64 lock lines between the cores.
+inline size_t shardOf(uintptr_t p) { return static_cast<size_t>(((static_cast<uint64_t>(p) >> 18) * 0x9E3779B97F4A7C15ull) >> 58); }
 inline size_t homeOf(uint64_t h, size_t mask) { return static_cast<size_t>(h >> 8) & mask; }
 
 bool growShard(Shard &s)
@@ -255,7 +271,7 @@ bool growShard(Shard &s)
 bool tableInsert(const Entry &e, Entry *old)
 {
     uint64_t h = mix(e.ptr);
-    Shard &s = g_shards[shardOf(h)];
+    Shard &s = g_shards[shardOf(e.ptr)];
     s.lock.lock();
     if ((s.n + 1) * 10 > s.cap * 7)
         growShard(s);
@@ -286,7 +302,7 @@ bool tableInsert(const Entry &e, Entry *old)
 bool tableErase(uintptr_t ptr, Entry *out)
 {
     uint64_t h = mix(ptr);
-    Shard &s = g_shards[shardOf(h)];
+    Shard &s = g_shards[shardOf(ptr)];
     s.lock.lock();
     if (!s.tab || s.n == 0)
     {
@@ -409,38 +425,117 @@ inline void bumpPeak(std::atomic<int64_t> &peak, int64_t v)
     }
 }
 
-inline void addTo(Counters &c, int64_t bytes, int64_t count)
+inline uint32_t activeStripes()
 {
-    int64_t live = c.liveB.fetch_add(bytes, std::memory_order_relaxed) + bytes;
-    c.liveC.fetch_add(count, std::memory_order_relaxed);
-    c.totB.fetch_add(bytes, std::memory_order_relaxed);
-    c.totC.fetch_add(count, std::memory_order_relaxed);
-    bumpPeak(c.peakB, live);
+    uint32_t n = g_nextStripe.load(std::memory_order_relaxed);
+    return n < kCStripes ? n : kCStripes;
 }
-inline void subFrom(Counters &c, int64_t bytes, int64_t count)
+
+// Counter stripe of this thread: the stripe of bump() (index + 1) when it owns a slot, else the shared last one.
+inline int myStripe(Tls &t)
 {
-    c.liveB.fetch_sub(bytes, std::memory_order_relaxed);
-    c.liveC.fetch_sub(count, std::memory_order_relaxed);
+    if (MT_UNLIKELY(t.stripe == 0))
+        assignStripe(t);
+    return t.stripe <= kCStripes - 1 ? t.stripe - 1 : kCStripes - 1;
+}
+
+// Sum of one counter over the active stripes (field picks live bytes of a site / scope / the total).
+template <class F> inline int64_t sumLive(F pick)
+{
+    int64_t sum = 0;
+    uint32_t n = activeStripes();
+    for (uint32_t i = 0; i < n; ++i)
+        sum += pick(g_cs[i]).liveB.load(std::memory_order_relaxed);
+    return sum;
+}
+
+// Peak: exact global peak would need the sum on every allocation. A thread looks at the sum only when its own live bytes set a new
+// high by 12.5 % (+1 KiB) over the last look (every new high while a single stripe exists, where the sum is its own value, exact);
+// the shared peak is the maximum of those sums. It is a lower bound of the true peak and also at most the true peak.
+template <class F> inline void notePeak(Cnt &mine, int64_t live, std::atomic<int64_t> &peak, F pick)
+{
+    int64_t chk = mine.checked.load(std::memory_order_relaxed);
+    if (MT_LIKELY(live <= chk))
+        return;
+    if (activeStripes() > 1 && live < chk + (chk >> 3) + 1024)
+        return;
+    mine.checked.store(live, std::memory_order_relaxed);
+    bumpPeak(peak, sumLive(pick));
+}
+
+template <class F> inline void addCnt(Cnt &c, int64_t bytes, int64_t count, bool shared, std::atomic<int64_t> &peak, F pick)
+{
+    int64_t live;
+    if (MT_LIKELY(!shared))
+    {
+        live = c.liveB.load(std::memory_order_relaxed) + bytes;
+        c.liveB.store(live, std::memory_order_relaxed);
+        c.liveC.store(c.liveC.load(std::memory_order_relaxed) + count, std::memory_order_relaxed);
+        c.totB.store(c.totB.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
+        c.totC.store(c.totC.load(std::memory_order_relaxed) + count, std::memory_order_relaxed);
+    }
+    else
+    {
+        live = c.liveB.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        c.liveC.fetch_add(count, std::memory_order_relaxed);
+        c.totB.fetch_add(bytes, std::memory_order_relaxed);
+        c.totC.fetch_add(count, std::memory_order_relaxed);
+    }
+    notePeak(c, live, peak, pick);
+}
+inline void subCnt(Cnt &c, int64_t bytes, int64_t count, bool shared)
+{
+    if (MT_LIKELY(!shared))
+    {
+        c.liveB.store(c.liveB.load(std::memory_order_relaxed) - bytes, std::memory_order_relaxed);
+        c.liveC.store(c.liveC.load(std::memory_order_relaxed) - count, std::memory_order_relaxed);
+    }
+    else
+    {
+        c.liveB.fetch_sub(bytes, std::memory_order_relaxed);
+        c.liveC.fetch_sub(count, std::memory_order_relaxed);
+    }
 }
 
 void applyAdd(const Entry &e)
 {
-    Site &s = g_sites[e.site];
-    int64_t live = s.liveB.fetch_add(static_cast<int64_t>(e.bytes), std::memory_order_relaxed) + static_cast<int64_t>(e.bytes);
-    s.liveC.fetch_add(e.count, std::memory_order_relaxed);
-    s.totB.fetch_add(static_cast<int64_t>(e.bytes), std::memory_order_relaxed);
-    s.totC.fetch_add(e.count, std::memory_order_relaxed);
-    bumpPeak(s.peakB, live);
-    addTo(g_scopes[e.scope], static_cast<int64_t>(e.bytes), e.count);
-    addTo(g_total, static_cast<int64_t>(e.bytes), e.count);
+    int si = myStripe(tl);
+    bool sh = si == kCStripes - 1;
+    CStripe &cs = g_cs[si];
+    int64_t b = static_cast<int64_t>(e.bytes);
+    uint32_t site = e.site, scope = e.scope;
+    addCnt(cs.sites[site], b, e.count, sh, g_sites[site].peakB, [site](CStripe &x) -> Cnt & { return x.sites[site]; });
+    addCnt(cs.scopes[scope], b, e.count, sh, g_scopePeak[scope], [scope](CStripe &x) -> Cnt & { return x.scopes[scope]; });
+    addCnt(cs.total, b, e.count, sh, g_totalPeak, [](CStripe &x) -> Cnt & { return x.total; });
 }
 void applySub(const Entry &e)
 {
-    Site &s = g_sites[e.site];
-    s.liveB.fetch_sub(static_cast<int64_t>(e.bytes), std::memory_order_relaxed);
-    s.liveC.fetch_sub(e.count, std::memory_order_relaxed);
-    subFrom(g_scopes[e.scope], static_cast<int64_t>(e.bytes), e.count);
-    subFrom(g_total, static_cast<int64_t>(e.bytes), e.count);
+    int si = myStripe(tl);
+    bool sh = si == kCStripes - 1;
+    CStripe &cs = g_cs[si];
+    int64_t b = static_cast<int64_t>(e.bytes);
+    subCnt(cs.sites[e.site], b, e.count, sh);
+    subCnt(cs.scopes[e.scope], b, e.count, sh);
+    subCnt(cs.total, b, e.count, sh);
+}
+
+struct Sum
+{
+    int64_t liveB = 0, liveC = 0, totB = 0, totC = 0;
+};
+template <class F> Sum sumOf(F pick)
+{
+    Sum r;
+    uint32_t n = g_cs ? activeStripes() : 0;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        const Cnt &c = pick(g_cs[i]);
+        r.liveB += c.liveB.load(std::memory_order_relaxed);
+        r.liveC += c.liveC.load(std::memory_order_relaxed);
+        r.totB += c.totB.load(std::memory_order_relaxed);
+        r.totC += c.totC.load(std::memory_order_relaxed);
+    }
+    return r;
 }
 
 // ---------------------------------------------------------------- the stack walk
@@ -603,6 +698,7 @@ void initTracker()
     }
     g_sites = static_cast<Site *>(mapAnon(sizeof(Site) * kSiteCap));
     g_filter = static_cast<std::atomic<uint16_t> *>(mapAnon(sizeof(uint16_t) << kFilterBits));
+    g_cs = static_cast<CStripe *>(mapAnon(sizeof(CStripe) * kCStripes));
     for (Shard &s : g_shards)
         growShard(s);
     if (g_sites)
@@ -632,7 +728,7 @@ void initTracker()
         if (v >= 1 && v <= kMaxDepth)
             g_depth.store(v);
     }
-    if (!g_sites || !g_filter)
+    if (!g_sites || !g_filter || !g_cs)
         m = Mode::Off;
     g_mode.store(static_cast<int>(m), std::memory_order_release);
     g_init.store(2, std::memory_order_release);
@@ -852,16 +948,18 @@ Snapshot snap()
     s.mode = mode();
     s.allocations = allocations();
     s.frees = memtrack::frees();
-    s.liveBytes = g_total.liveB.load(std::memory_order_relaxed);
-    s.liveCount = g_total.liveC.load(std::memory_order_relaxed);
+    Sum tot = sumOf([](const CStripe &x) -> const Cnt & { return x.total; });
+    s.liveBytes = tot.liveB;
+    s.liveCount = tot.liveC;
     s.trackerBytes = memtrack::trackerBytes();
     for (int i = 0; i < kMaxScopes; ++i)
     {
-        s.scopes[i].liveBytes = g_scopes[i].liveB.load(std::memory_order_relaxed);
-        s.scopes[i].liveCount = g_scopes[i].liveC.load(std::memory_order_relaxed);
-        s.scopes[i].totalBytes = g_scopes[i].totB.load(std::memory_order_relaxed);
-        s.scopes[i].totalCount = g_scopes[i].totC.load(std::memory_order_relaxed);
-        s.scopes[i].peakBytes = g_scopes[i].peakB.load(std::memory_order_relaxed);
+        Sum x = sumOf([i](const CStripe &c) -> const Cnt & { return c.scopes[i]; });
+        s.scopes[i].liveBytes = x.liveB;
+        s.scopes[i].liveCount = x.liveC;
+        s.scopes[i].totalBytes = x.totB;
+        s.scopes[i].totalCount = x.totC;
+        s.scopes[i].peakBytes = std::max(g_scopePeak[i].load(std::memory_order_relaxed), x.liveB);
     }
     if (!g_sites)
         return s;
@@ -880,11 +978,12 @@ Snapshot snap()
         r.site = i;
         r.scope = st.scope;
         r.depth = st.depth;
-        r.liveBytes = st.liveB.load(std::memory_order_relaxed);
-        r.liveCount = st.liveC.load(std::memory_order_relaxed);
-        r.totalBytes = st.totB.load(std::memory_order_relaxed);
-        r.totalCount = st.totC.load(std::memory_order_relaxed);
-        r.peakBytes = st.peakB.load(std::memory_order_relaxed);
+        Sum x = sumOf([i](const CStripe &c) -> const Cnt & { return c.sites[i]; });
+        r.liveBytes = x.liveB;
+        r.liveCount = x.liveC;
+        r.totalBytes = x.totB;
+        r.totalCount = x.totC;
+        r.peakBytes = std::max(st.peakB.load(std::memory_order_relaxed), x.liveB);
     }
     s.sites = rows;
     s.mapped_ = bytes;
@@ -1012,16 +1111,22 @@ uint64_t threadAllocations() { return tl.allocs; }
 size_t liveBytes(const char *scope)
 {
     if (!scope)
-        return static_cast<size_t>(clampPos(g_total.liveB.load(std::memory_order_relaxed)));
+        return static_cast<size_t>(clampPos(sumOf([](const CStripe &x) -> const Cnt & { return x.total; }).liveB));
     uint32_t n = g_scopeCount.load(std::memory_order_acquire);
     for (uint32_t i = 0; i < n; ++i)
         if (!strcmp(g_scopeNames[i], scope))
-            return static_cast<size_t>(clampPos(g_scopes[i].liveB.load(std::memory_order_relaxed)));
+            return static_cast<size_t>(clampPos(sumOf([i](const CStripe &x) -> const Cnt & { return x.scopes[i]; }).liveB));
     return 0;
 }
 
 // the tables of sites and the filter are mapped lazily (only touched pages are resident): the sites in use count, not the reservation
-size_t trackerBytes() { return g_mapped.load(std::memory_order_relaxed) - sizeof(Site) * kSiteCap - (sizeof(uint16_t) << kFilterBits) + sizeof(Site) * g_siteCount.load(std::memory_order_relaxed); }
+size_t trackerBytes()
+{
+    size_t reserved = sizeof(Site) * kSiteCap + (sizeof(uint16_t) << kFilterBits) + sizeof(CStripe) * kCStripes;
+    size_t used = sizeof(Site) * g_siteCount.load(std::memory_order_relaxed);
+    used += static_cast<size_t>(activeStripes()) * (sizeof(Cnt) * (g_siteCount.load(std::memory_order_relaxed) + kMaxScopes + 1)); // touched counters
+    return g_mapped.load(std::memory_order_relaxed) - reserved + used;
+}
 
 Mode mode() { return static_cast<Mode>(g_mode.load(std::memory_order_relaxed)); }
 

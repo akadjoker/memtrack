@@ -175,6 +175,55 @@ static void testThreads()
     check(memtrack::liveBytes("t_thread") == 0, "blocks freed by another thread leave their scope");
 }
 
+static __attribute__((noinline)) void *siteAlloc(size_t n) { return malloc(n); }
+static void *stripeMain(void *arg)
+{
+    MEMTRACK_SCOPE("t_stripe");
+    void **mine = static_cast<void **>(arg);
+    for (int i = 0; i < 50000; ++i)
+    {
+        void *p = siteAlloc(48);
+        if (i % 5)
+            free(p);
+        else
+            mine[i / 5] = p;
+    }
+    return nullptr;
+}
+
+static void testStripes()
+{
+    const int T = 4;
+    static void *keep[T][10000];
+    pthread_t th[T];
+    for (int i = 0; i < T; ++i)
+        pthread_create(&th[i], nullptr, stripeMain, keep[i]);
+    for (int i = 0; i < T; ++i)
+        pthread_join(th[i], nullptr);
+    memtrack::Snapshot s = memtrack::snap();
+    uint16_t scope = memtrack::memtrack_register_scope("t_stripe");
+    int64_t tb = 0, tc = 0, lb = 0, lc = 0, peak = 0;
+    int rows = 0;
+    for (uint32_t i = 0; i < s.siteCount; ++i)
+        if (s.sites[i].scope == scope)
+        {
+            ++rows;
+            tb += s.sites[i].totalBytes;
+            tc += s.sites[i].totalCount;
+            lb += s.sites[i].liveBytes;
+            lc += s.sites[i].liveCount;
+            peak = s.sites[i].peakBytes;
+        }
+    check(rows == 1, "four threads allocating at one site make one site");
+    check(tc == T * 50000 && tb == int64_t(T) * 50000 * 48, "four threads at one site: totals exact");
+    check(lc == T * 10000 && lb == int64_t(T) * 10000 * 48, "four threads at one site: live exact");
+    check(peak >= lb && peak <= tb, "peak between live and total");
+    for (int i = 0; i < T; ++i)
+        for (int k = 0; k < 10000; ++k)
+            free(keep[i][k]);  // freed by the main thread: its stripe goes negative, the sum stays right
+    check(memtrack::liveBytes("t_stripe") == 0, "freed on another thread: live back to zero");
+}
+
 static void testSampling()
 {
     memtrack::setSampleInterval(4096);
@@ -262,6 +311,7 @@ int main()
     testFreedNotReported();
     testRealloc();
     testThreads();
+    testStripes();
     testSampling();
     testCoroutineStack();
     printf("memtrack: %d checks, %d failed, mapped tracker memory %zu kB\n", g_checks, g_failed, memtrack::trackerBytes() / 1024);

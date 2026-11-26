@@ -87,15 +87,38 @@ Measured on a web-engine test doing about 2 million allocations a second: `count
 
 - Linux, glibc and GCC (x86_64 tested). It refuses to configure with a sanitizer: AddressSanitizer interposes malloc too.
 - Code built without frame pointers (glibc, most of libstdc++) cuts the walk short; the site shown is still the first frame of your code.
+- Peak bytes are a lower bound of the true peak, exact with one thread: counters are per-thread stripes (no shared cache line, so full mode scales); a global peak would need the sum of all stripes on every allocation. A thread looks at the sum when its own live bytes set a new high by 12.5 % (+1 KiB) over its last look (on every new high while only one thread has allocated); the report prints the maximum of those sums and of the live sum at snapshot time. Live and total counts are exact (a block freed by another thread subtracts in the freeing thread's stripe; only the sum is meaningful). Threads beyond the 63rd share one stripe with atomic adds.
 - `sample` gives estimates; use `full` when a test needs exact bytes.
 - A block is charged to the scope that allocated it; a `realloc` moves it to the scope of the thread that reallocated it.
+
+## Performance
+
+`bench/bench.cpp` (`memtrack_bench`, and `memtrack_bench_plain` without the tracker): each thread keeps 1024 live blocks and replaces one at a time (free the old one, allocate 16..1040 bytes), 2,000,000 pairs per thread, all threads at the same call site. Nanoseconds per malloc + free pair per thread, mean of 2 runs, x86_64, Linux, GCC `-O2` (RelWithDebInfo), machine load average about 1 during the runs.
+
+| mode | 1 thread | 4 threads |
+|---|---|---|
+| plain (no tracker) | 15 | 18 |
+| off | 21 | 22 |
+| count | 23 | 23 |
+| sample (128 KiB) | 24 | 30 |
+| full | 53 | 55 |
+| full, before the striped counters | 99 | 1196 |
+| valgrind massif | 297 | |
+| valgrind memcheck | 839 | |
+
+Full mode cost 1 thread to 4 threads was 12x before (every recorded allocation did about 15 atomic read-modify-writes on counters shared by all threads, and the pointer table's 64 shard locks were picked by the hash of the whole pointer, so each thread hit every lock line and the lines bounced between cores). Now the counters are per-thread stripes written with plain load + store, and the shard comes from the 256 KiB address region of the block (a thread allocates from its own arena, so it keeps meeting the same few shards). Valgrind runs use 200,000 pairs.
+
+```
+cmake -B build -DMEMTRACK=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build
+MEMTRACK=full ./build/memtrack_bench 4          # threads, pairs
+```
 
 ## Build and test this repository
 
 ```
 cmake -B build -DMEMTRACK=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
-./build/memtrack_test                       # 31 checks
+./build/memtrack_test                       # 36 checks
 MEMTRACK=full ./build/memtrack_example      # the report above
 ```
 
